@@ -325,37 +325,142 @@ fill_path :: proc(
 ) {
 	// TODO: add an enum to choose b/w traditional and the new rasterizer
 	if antialiasing {
-		fill_path_traditional(
-			path,
-			color,
-			target,
-			antialiasing_1d = true,
-			scanlines_per_pixel = 15,
-		)
+		fill_path_traditional_1d_aa(path, color, target, 15)
 	} else {
-		fill_path_traditional(
-			path,
-			color,
-			target,
-			antialiasing_1d = false,
-			scanlines_per_pixel = 1,
-		)
+		fill_path_traditional(path, color, target)
 	}
 }
 
 /*
-	Fill `path` with a given `color`.
+	Fill `path` with a given `color` (No Antialiasing).
 
 	Traditional scan conversion algorithm as described in
 	 "How the stb_truetype Anti-Aliased Software Rasterizer v2 Works"
 	 (https://www.nothings.org/gamedev/rasterize/)
 	 								by Sean Barrett
 */
-fill_path_traditional :: proc(
+fill_path_traditional :: proc(path: []vec2, color: ColorLinPremul, target: ^RenderTarget) {
+	// TODO: add support for multiple contours
+	// TODO: antialiasing_1d bool is useless right now, it is on by default
+	n := len(path)
+
+	// 1. gather edges
+	all_edges := make([][2]vec2, n)
+	defer delete(all_edges)
+
+	edge_count: int
+	for i in 0 ..< n {
+		if path[i].y != path[(i + 1) % n].y { 	// skip horizontal edges
+			all_edges[edge_count] = {path[i], path[(i + 1) % n]}
+			edge_count += 1
+		}
+	}
+
+	edges := all_edges[:edge_count]
+	if edge_count == 0 do return
+
+	// 2. sort by vertex
+	slice.sort_by(edges, edge_miny_cmp)
+
+	// 3. Move a scanline in +y direction
+	min_y := math.floor(min(edges[0][0].y, edges[0][1].y))
+	s_y := int(min_y)
+	scanline_y := min_y + 0.5
+
+	active_edges: [dynamic]ActiveEdge
+	defer delete(active_edges)
+
+	edge_head: int = 0
+	for {
+		// -> add to active edges (intersecting scanline)
+		for edge_id in edge_head ..< len(edges) {
+			edge := edges[edge_id]
+			// if edge crosses scanline add to the list
+			if edge[0].y < scanline_y || edge[1].y < scanline_y {
+				x_intersection, slope_inv := get_edge_params(edge, scanline_y)
+				append(
+					&active_edges,
+					ActiveEdge {
+						edge = edge,
+						edge_id = edge_id,
+						x_intersection = x_intersection,
+						inverse_slope = slope_inv,
+					},
+				)
+				edge_head += 1
+			} else {
+				break
+			}
+		}
+		// print_active_edge_ids("(after-add) Active Edges: ", active_edges[:])
+
+		// -> remove edges past scanline
+		#reverse for active_edge, ae_id in active_edges {
+			edge := active_edge.edge
+			if edge[0].y < scanline_y && edge[1].y < scanline_y {
+				unordered_remove(&active_edges, ae_id)
+			}
+		}
+
+		// print_active_edge_ids("(after-remove) Active Edges: ", active_edges[:])
+
+		if len(active_edges) == 0 && edge_head >= len(edges) do break
+
+		// -> sort active edges by their x intersection
+		slice.stable_sort_by(active_edges[:], edge_x_intersection_cmp)
+
+
+		// -> Compute the coverage
+		// Go over the intersections & alternately flip the coverage
+		coverage: bool
+		x_prev: f32
+		for active_edge, ae_id in active_edges {
+			x_curr := active_edge.x_intersection
+
+			if coverage {
+				x1 := max(0, int(math.floor(x_prev + 0.5)))
+				x2 := min(int(math.floor(x_curr + 0.5)), target.w)
+
+				for x in x1 ..< x2 {
+					// TODO: Use a slice filling operation and avoid duplicate bound checking
+					color_pixel(x, s_y, color, target)
+				}
+			}
+
+			// flip
+			coverage = !coverage
+			x_prev = x_curr
+		}
+
+
+		scanline_y += 1
+		s_y += 1
+
+		if s_y >= target.h {
+			break
+		}
+
+		// Update x insersections of the active edges
+		for &active_edge in active_edges {
+			advance_active_edge(&active_edge)
+		}
+
+	}
+}
+
+/*
+	Fill `path` with a given `color`
+	(With 1D Anti-Aliasing & Multiple scanlines per pixel row).
+
+	Traditional scan conversion algorithm as described in
+	 "How the stb_truetype Anti-Aliased Software Rasterizer v2 Works"
+	 (https://www.nothings.org/gamedev/rasterize/)
+	 								by Sean Barrett
+*/
+fill_path_traditional_1d_aa :: proc(
 	path: []vec2,
 	color: ColorLinPremul,
 	target: ^RenderTarget,
-	antialiasing_1d: bool = false,
 	scanlines_per_pixel: int = 1,
 ) {
 	// TODO: add support for multiple contours
@@ -385,7 +490,7 @@ fill_path_traditional :: proc(
 	scan_inc: f32 = 1 / f32(scanlines_per_pixel)
 	s_y := int(min_y)
 	scanline_y := min_y + 0.5 * scan_inc
-	scanline_idx : int
+	scanline_idx: int
 
 	// TODO: take allocator as parameter
 	scanline_coverage := make([]f32, target.w)
@@ -450,19 +555,19 @@ fill_path_traditional :: proc(
 			ix_prev_floor := int(math.floor(x_prev))
 			ix_prev_ceil := int(x_prev_ceil)
 
-// 			if debug_cond {
-// 				fmt.printfln(
-// 					"[Scanline: %.2f] [%d, %.2f , %d] -> [%d, %.2f , %d]",
-// 					scanline_y,
-// 					ix_prev_floor,
-// 					x_prev,
-// 					ix_prev_ceil,
-// 					ix_curr_floor,
-// 					x_curr,
-// 					ix_curr_ceil,
-// 				)
-// 			}
-//
+			// 			if debug_cond {
+			// 				fmt.printfln(
+			// 					"[Scanline: %.2f] [%d, %.2f , %d] -> [%d, %.2f , %d]",
+			// 					scanline_y,
+			// 					ix_prev_floor,
+			// 					x_prev,
+			// 					ix_prev_ceil,
+			// 					ix_curr_floor,
+			// 					x_curr,
+			// 					ix_curr_ceil,
+			// 				)
+			// 			}
+			//
 			// skip the points in left of view
 			if x_curr_floor < 0 {
 				coverage = 1.0 - coverage

@@ -3,6 +3,7 @@ package savage_demo
 import "core:fmt"
 import "core:math"
 import "core:math/rand"
+import  "core:slice"
 import sg "savage"
 
 DEFAULT_W :: 100
@@ -54,7 +55,8 @@ PathPage :: struct {
 	fill_color:        sg.ColorLinPremul,
 	switch_duration:   f64,
 	switch_counter:    int,
-	half_pixel_offset: bool,
+	half_pixel_offset: int,
+	antialiasing:      bool,
 }
 
 // CoordinateTestPage :: struct {}
@@ -337,21 +339,34 @@ draw_path_page :: proc(input: Input) {
 	path := &path_page.path
 
 	num_p_releases: int
+	num_o_releases: int
+	num_a_releases: int
 	#reverse for key_event in input.key_events {
-		// Press P for toggling the half pixel offset
+		// Press P for inc the half pixel offset
 		if key_event.key == .P && key_event.action == .RELEASE {
 			num_p_releases += 1
 		}
+		// Press O for dec the half pixel offset
+		if key_event.key == .O && key_event.action == .RELEASE {
+			num_o_releases += 1
+		}
+		// Press P for toggling the half pixel offset
+		if key_event.key == .A && key_event.action == .RELEASE {
+			num_a_releases += 1
+		}
 	}
 
+	pixel_offset: f32
 	if num_p_releases % 2 != 0 {
-		path_page.half_pixel_offset = !path_page.half_pixel_offset
+		path_page.half_pixel_offset += 1
 	}
-
-	pixel_offset: f32 = 0
-	if path_page.half_pixel_offset {
-		pixel_offset = 0.5
+	if num_o_releases % 2 != 0 {
+		path_page.half_pixel_offset -= 1
 	}
+	if num_a_releases % 2 != 0 {
+		path_page.antialiasing = !path_page.antialiasing
+	}
+	pixel_offset = 0.5 * f32(path_page.half_pixel_offset)
 
 
 	n := rand.int_range(3, 20)
@@ -370,7 +385,7 @@ draw_path_page :: proc(input: Input) {
 		} else if count % 3 == 1 {
 			// sampling non self-intersecting
 			offset := vec2{+0, +0} * vec2{w, h}
-			bbox : [4]f32 = {0, 0, w, h}
+			bbox: [4]f32 = {0, 0, w, h}
 			bbox.xy += offset
 			bbox.zw += offset
 			random_simple_polygon_path(path, n, bbox[0], bbox[1], bbox[2], bbox[3], 0.0)
@@ -409,10 +424,11 @@ draw_path_page :: proc(input: Input) {
 			fc^ = sg.to_linear_premul({150, 150, 0, 255})
 		}
 	}
-	for &pt in path {
+	path_to_draw := slice.clone(path^)
+	for &pt in path_to_draw {
 		pt = {math.floor(pt.x), math.floor(pt.y)} + pixel_offset
 	}
-	sg.fill_path(path^, fc^, &render_target)
+	sg.fill_path(path_to_draw, fc^, &render_target, path_page.antialiasing)
 }
 
 //
