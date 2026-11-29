@@ -5,10 +5,10 @@ import "core:math"
 import "core:math/rand"
 import sg "savage"
 
-DEFAULT_W :: 1600
-DEFAULT_H :: 1600
-PIXEL_SCALE_X :: 1
-PIXEL_SCALE_Y :: 1
+DEFAULT_W :: 100
+DEFAULT_H :: 100
+PIXEL_SCALE_X :: 16
+PIXEL_SCALE_Y :: 16
 TITLE :: "Savage Demo"
 
 AppState :: struct {
@@ -50,10 +50,10 @@ QuadPage :: struct {
 	switch_counter:  int,
 }
 PathPage :: struct {
-	path:            []vec2,
-	fill_color:      sg.ColorLinPremul,
-	switch_duration: f64,
-	switch_counter:  int,
+	path:              []vec2,
+	fill_color:        sg.ColorLinPremul,
+	switch_duration:   f64,
+	switch_counter:    int,
 	half_pixel_offset: bool,
 }
 
@@ -299,6 +299,35 @@ draw_quad_page :: proc(input: Input) {
 
 //
 
+random_simple_polygon_path :: proc(
+	path: ^[]vec2,
+	num_sides: int,
+	x_min: f32,
+	y_min: f32,
+	x_max: f32,
+	y_max: f32,
+	vertex_dist_var: f32 = 0.5,
+) {
+	sampled_angle: f32
+	angle_bin_size: f32 = 2 * math.PI / f32(num_sides)
+	sampled_length: f32
+	assert(
+		len(path) == num_sides,
+		fmt.aprintfln("Length of path (%d) != `num_sides` (%d).", len(path), num_sides),
+	)
+	assert(
+		0 <= vertex_dist_var && vertex_dist_var <= 1.0,
+		fmt.aprintfln("`vertex_dist_var` (%f) not in [0, 1]", vertex_dist_var),
+	)
+	center := vec2{(x_min + x_max) / 2, (y_min + y_max) / 2}
+	max_vertex_dist := min(x_max - x_min, y_max - y_min) / 2
+	for i in 0 ..< num_sides {
+		sampled_angle = rand.float32_range(f32(i) * angle_bin_size, f32(i + 1) * angle_bin_size)
+		sampled_length = rand.float32_range(vertex_dist_var * max_vertex_dist, max_vertex_dist)
+		path[i] = center + sampled_length * vec2{math.cos(sampled_angle), math.sin(sampled_angle)}
+	}
+}
+
 draw_path_page :: proc(input: Input) {
 	bg_color := sg.to_linear_premul({40, 40, 80, 255})
 	sg.clear_render_target(bg_color, &render_target)
@@ -307,7 +336,7 @@ draw_path_page :: proc(input: Input) {
 	count := int(input.time / path_page.switch_duration)
 	path := &path_page.path
 
-	num_p_releases : int
+	num_p_releases: int
 	#reverse for key_event in input.key_events {
 		// Press P for toggling the half pixel offset
 		if key_event.key == .P && key_event.action == .RELEASE {
@@ -319,16 +348,13 @@ draw_path_page :: proc(input: Input) {
 		path_page.half_pixel_offset = !path_page.half_pixel_offset
 	}
 
-	pixel_offset : f32 = 0
+	pixel_offset: f32 = 0
 	if path_page.half_pixel_offset {
 		pixel_offset = 0.5
 	}
 
 
 	n := rand.int_range(3, 20)
-	sampled_angle: f32
-	angle_bin_size: f32 = 2 * math.PI / f32(n)
-	sampled_length: f32
 	w, h := f32(render_target.w), f32(render_target.h)
 	if count != path_page.switch_counter {
 		delete(path^)
@@ -343,18 +369,18 @@ draw_path_page :: proc(input: Input) {
 			fc^ = sg.to_linear_premul({128, 255, 0, 255})
 		} else if count % 3 == 1 {
 			// sampling non self-intersecting
-			for i in 0 ..< n {
-				sampled_angle = rand.float32_range(
-					f32(i) * angle_bin_size,
-					f32(i + 1) * angle_bin_size,
-				)
-				sampled_length = rand.float32_range(0.3, 0.45) * f32(math.min(w, h))
-				path[i].x = 0.5 * w + sampled_length * math.cos(sampled_angle)
-				path[i].y = 0.5 * h + sampled_length * math.sin(sampled_angle)
-			}
+			offset := vec2{+0, +0} * vec2{w, h}
+			bbox : [4]f32 = {0, 0, w, h}
+			bbox.xy += offset
+			bbox.zw += offset
+			random_simple_polygon_path(path, n, bbox[0], bbox[1], bbox[2], bbox[3], 0.0)
+			// fmt.printf("Sampled path: %v", path)
 			fc^ = sg.to_linear_premul({255, 128, 0, 255})
 		} else {
 			// sampling non self-intersecting (rectangularized)
+			sampled_angle: f32
+			angle_bin_size: f32 = 2 * math.PI / f32(n)
+			sampled_length: f32
 			keypoints := make([]vec2, n)
 			defer delete(keypoints)
 			for i in 0 ..< n {

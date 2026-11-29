@@ -66,7 +66,7 @@ viewer_key_callback :: proc "c" (
 	viewer := (^Viewer)(glfw.GetWindowUserPointer(window))
 	context = runtime.default_context()
 	if action == glfw.PRESS {
-		if key == glfw.KEY_ESCAPE {
+		if key == glfw.KEY_ESCAPE || key == glfw.KEY_Q {
 			glfw.SetWindowShouldClose(window, true)
 		} else if key == glfw.KEY_GRAVE_ACCENT {
 			viewer.show_info = !viewer.show_info

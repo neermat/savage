@@ -1,8 +1,18 @@
+/*
+	Savage: A from-scratch 2D graphics library
+
+
+	- Coordinates: pixel units, origin top-left, y down.
+		- Pixel (i, j) = square [i, i+1) x [j, j+1), centre at +0.5.
+		- Target = [0, w) x [0, h).
+*/
 package savage
+// TODO: check coord convention - a page to check that
 
 import "core:fmt"
 import "core:math"
 import "core:slice"
+
 
 // TODO: Learn more struct/array alignment and SIMD optimizations
 // TODO: Support hexcode style color input (with u32?)
@@ -286,8 +296,8 @@ get_edge_params :: proc(end_points: [2]vec2, y: f32) -> (x: f32, slope_inv: f32)
 	return x, slope_inv
 }
 
-active_edge_increment_y :: proc(edge: ^ActiveEdge) {
-	edge.x_intersection += edge.inverse_slope
+advance_active_edge :: proc(edge: ^ActiveEdge, dy: f32 = 1) {
+	edge.x_intersection += dy * edge.inverse_slope
 }
 
 edge_miny_cmp :: proc(edge_a, edge_b: [2]vec2) -> bool {
@@ -306,6 +316,33 @@ print_active_edge_ids :: proc(prefix: string, edges: []ActiveEdge) {
 	fmt.print("\n")
 }
 
+
+fill_path :: proc(
+	path: []vec2,
+	color: ColorLinPremul,
+	target: ^RenderTarget,
+	antialiasing: bool = true,
+) {
+	// TODO: add an enum to choose b/w traditional and the new rasterizer
+	if antialiasing {
+		fill_path_traditional(
+			path,
+			color,
+			target,
+			antialiasing_1d = true,
+			scanlines_per_pixel = 15,
+		)
+	} else {
+		fill_path_traditional(
+			path,
+			color,
+			target,
+			antialiasing_1d = false,
+			scanlines_per_pixel = 1,
+		)
+	}
+}
+
 /*
 	Fill `path` with a given `color`.
 
@@ -314,8 +351,15 @@ print_active_edge_ids :: proc(prefix: string, edges: []ActiveEdge) {
 	 (https://www.nothings.org/gamedev/rasterize/)
 	 								by Sean Barrett
 */
-fill_path :: proc(path: []vec2, color: ColorLinPremul, target: ^RenderTarget) {
+fill_path_traditional :: proc(
+	path: []vec2,
+	color: ColorLinPremul,
+	target: ^RenderTarget,
+	antialiasing_1d: bool = false,
+	scanlines_per_pixel: int = 1,
+) {
 	// TODO: add support for multiple contours
+	// TODO: antialiasing_1d bool is useless right now, it is on by default
 	n := len(path)
 
 	// 1. gather edges
@@ -337,16 +381,22 @@ fill_path :: proc(path: []vec2, color: ColorLinPremul, target: ^RenderTarget) {
 	slice.sort_by(edges, edge_miny_cmp)
 
 	// 3. Move a scanline in +y direction
-	scanline_start := min(edges[0][0].y, edges[0][1].y)
-	scanline_y := math.floor(scanline_start)
+	min_y := math.floor(min(edges[0][0].y, edges[0][1].y))
+	scan_inc: f32 = 1 / f32(scanlines_per_pixel)
+	s_y := int(min_y)
+	scanline_y := min_y + 0.5 * scan_inc
+	scanline_idx : int
 
 	// TODO: take allocator as parameter
+	scanline_coverage := make([]f32, target.w)
+	defer delete(scanline_coverage)
+
 	active_edges: [dynamic]ActiveEdge
 	defer delete(active_edges)
 
 	edge_head: int = 0
 	for {
-		// add to active edges (intersecting scanline)
+		// -> add to active edges (intersecting scanline)
 		for edge_id in edge_head ..< len(edges) {
 			edge := edges[edge_id]
 			// if edge crosses scanline add to the list
@@ -368,7 +418,7 @@ fill_path :: proc(path: []vec2, color: ColorLinPremul, target: ^RenderTarget) {
 		}
 		// print_active_edge_ids("(after-add) Active Edges: ", active_edges[:])
 
-		// remove edges past scanline
+		// -> remove edges past scanline
 		#reverse for active_edge, ae_id in active_edges {
 			edge := active_edge.edge
 			if edge[0].y < scanline_y && edge[1].y < scanline_y {
@@ -380,35 +430,104 @@ fill_path :: proc(path: []vec2, color: ColorLinPremul, target: ^RenderTarget) {
 
 		if len(active_edges) == 0 && edge_head >= len(edges) do break
 
-
-		// sort active edges by their x intersection
+		// -> sort active edges by their x intersection
 		slice.stable_sort_by(active_edges[:], edge_x_intersection_cmp)
 
-		// Go over the intersections & Alternative color the pixels
-		fill: bool = true
+
+		// -> Compute the coverage
+		// Go over the intersections & alternately flip the coverage
+		coverage: f32 = 0.0
+		x_prev: f32
 		for active_edge, ae_id in active_edges {
-			x_start := int(math.round(active_edge.x_intersection))
-			x_end: int
-			if ae_id < len(active_edges) - 1 {
-				x_end = int(math.round(active_edges[ae_id + 1].x_intersection))
-			} else {
-				x_end = int(target.w - 1)
+			x_curr := active_edge.x_intersection
+			// x_curr = min(x_curr, f32(target.w))
+
+			x_curr_floor := math.floor(x_curr)
+			ix_curr_floor := int(x_curr_floor)
+			ix_curr_ceil := int(math.ceil(x_curr))
+
+			x_prev_ceil := math.ceil(x_prev)
+			ix_prev_floor := int(math.floor(x_prev))
+			ix_prev_ceil := int(x_prev_ceil)
+
+// 			if debug_cond {
+// 				fmt.printfln(
+// 					"[Scanline: %.2f] [%d, %.2f , %d] -> [%d, %.2f , %d]",
+// 					scanline_y,
+// 					ix_prev_floor,
+// 					x_prev,
+// 					ix_prev_ceil,
+// 					ix_curr_floor,
+// 					x_curr,
+// 					ix_curr_ceil,
+// 				)
+// 			}
+//
+			// skip the points in left of view
+			if x_curr_floor < 0 {
+				coverage = 1.0 - coverage
+				x_prev = x_curr
+				continue
 			}
-			if fill {
-				for x in x_start ..= x_end {
-					color_pixel(int(x), int(scanline_y), color, target)
+
+			if x_prev >= f32(target.w) {
+				coverage = 1.0 - coverage
+				x_prev = x_curr
+				continue
+			}
+
+			// TODO: simplify further if possible
+			// TODO: are all these checks necessary here
+			if x_curr_floor < x_prev_ceil {
+				// both in same pixel
+				//  - fill x_prev -> x_curr (partial)
+				scanline_coverage[ix_curr_floor] += coverage * (x_curr - x_prev)
+			} else if x_curr_floor >= x_prev_ceil {
+				// TODO: do not spend time adding zero
+				//  - fill x_prev -> x_prev_ceil (partial)
+				if ix_prev_floor >= 0 && ix_prev_floor < target.w {
+					scanline_coverage[ix_prev_floor] += coverage * (x_prev_ceil - x_prev)
+				}
+				//  - fill x_prev_ceil -> x_floor (full pixels)
+				for x in ix_prev_ceil ..= ix_curr_floor - 1 {
+					if x >= 0 && x < target.w {
+						scanline_coverage[x] += coverage
+					}
+				}
+				//  - fill x_floor -> x_curr (full pixels)
+				if ix_curr_floor >= 0 && ix_curr_floor < target.w {
+					scanline_coverage[ix_curr_floor] += coverage * (x_curr - x_curr_floor)
 				}
 			}
-			fill = !fill
+
+			// flip
+			coverage = 1.0 - coverage
+			x_prev = x_curr
 		}
-		scanline_y += 1
+
+		// -> Advance every active edge to next scanline
+		scanline_y += scan_inc
+		scanline_idx += 1
+
+		// - flush if all subscanlines are done for a row
+		// curr_row := int(math.round(scanline_y))
+		if scanline_idx == scanlines_per_pixel {
+			for x in 0 ..< target.w {
+				coverage := scanline_coverage[x] * scan_inc
+				color_pixel(x, s_y, color * f16(coverage), target)
+			}
+			slice.zero(scanline_coverage)
+			s_y += 1
+			scanline_idx = 0
+			scanline_y = f32(s_y) + 0.5 * scan_inc
+		}
+
 		if int(scanline_y) >= target.h {
 			break
 		}
 
-		// Advance every active edge to next scanline
 		for &active_edge in active_edges {
-			active_edge_increment_y(&active_edge)
+			advance_active_edge(&active_edge, dy = scan_inc)
 		}
 
 	}
